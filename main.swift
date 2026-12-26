@@ -12,7 +12,7 @@ struct Win {
     let app: NSRunningApplication
     let title: String
     let minimized: Bool
-    let z: Int
+    var z: Int
 }
 
 func attr<T>(_ el: AXUIElement, _ name: String) -> T? {
@@ -27,6 +27,21 @@ func optionDown() -> Bool {
 
 // MARK: - Window enumeration
 
+// Each app's windows as last listed or focused, for when it is too busy to answer.
+var lastListed: [pid_t: [Win]] = [:]
+// Whether the user went to another Space since then, which takes open windows off screen.
+var spaceChanged = false
+let offScreen = 1_000_000
+
+// A window focused since the last listing (e.g. another tab) is missing there.
+func remember(_ w: AXUIElement, _ id: CGWindowID, _ pid: pid_t) {
+    if let i = lastListed[pid]?.firstIndex(where: { $0.id == id }) { lastListed[pid]![i].z = 0; return }
+    guard id != 0, let app = NSRunningApplication(processIdentifier: pid),
+          attr(w, kAXSubroleAttribute) == kAXStandardWindowSubrole else { return }
+    let title = attr(w, kAXTitleAttribute) as String? ?? ""
+    lastListed[pid, default: []].append(Win(ax: w, id: id, app: app, title: title.isEmpty ? app.localizedName ?? "" : title, minimized: false, z: 0))
+}
+
 func listWindows() -> [Win] {
     // Front-to-back z-order of on-screen windows. Needs no permission (we only read ids).
     var z = [CGWindowID: Int]()
@@ -38,24 +53,37 @@ func listWindows() -> [Win] {
     let me = getpid()
     let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
     var perApp = [[Win]](repeating: [], count: apps.count)
-    let lock = NSLock()
+    let lock = NSLock(), last = lastListed, moved = spaceChanged
     DispatchQueue.concurrentPerform(iterations: apps.count) { i in
-        let app = apps[i]
-        guard let ws: [AXUIElement] = attr(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) else { return }
+        let app = apps[i], known = last[app.processIdentifier] ?? []
         var out = [Win]()
-        for (j, w) in ws.enumerated() {
-            guard attr(w, kAXSubroleAttribute) as String? == kAXStandardWindowSubrole else { continue }
-            var id: CGWindowID = 0
-            _AXUIElementGetWindow(w, &id)
-            let title = attr(w, kAXTitleAttribute) as String? ?? ""
-            out.append(Win(ax: w, id: id, app: app,
-                           title: title.isEmpty ? app.localizedName ?? "" : title,
-                           minimized: attr(w, kAXMinimizedAttribute) as Bool? ?? false,
-                           // Off-screen (minimized/hidden) windows go last, grouped by app.
-                           z: z[id] ?? 1_000_000 + i * 1000 + j))
+        // Off-screen (minimized/hidden) windows go last, grouped by app.
+        func add(_ w: Win) { var w = w; w.z = z[w.id] ?? offScreen + i * 1000 + out.count; out.append(w) }
+        if let ws: [AXUIElement] = attr(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) {
+            for w in ws {
+                var id: CGWindowID = 0
+                _AXUIElementGetWindow(w, &id)
+                guard let subrole: String = attr(w, kAXSubroleAttribute) else {
+                    if let k = known.first(where: { $0.id == id }) { add(k) }
+                    continue
+                }
+                // AppKit reports a minimized window as a dialog.
+                let minimized = attr(w, kAXMinimizedAttribute) as Bool? ?? false
+                guard subrole == kAXStandardWindowSubrole || minimized else { continue }
+                let title = attr(w, kAXTitleAttribute) as String? ?? ""
+                add(Win(ax: w, id: id, app: app, title: title.isEmpty ? app.localizedName ?? "" : title, minimized: minimized, z: 0))
+            }
+        } else if !known.isEmpty {
+            // Too busy to answer: keep the windows that still exist. Closed windows and background tabs can
+            // exist too, so one that has left the screen counts as gone, unless its app or Space was hidden.
+            let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+            let open = Set(all.compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
+            known.filter { open.contains($0.id) && (z[$0.id] != nil || $0.z >= offScreen || moved || app.isHidden) }.forEach(add)
         }
         lock.lock(); perApp[i] = out; lock.unlock()
     }
+    lastListed = Dictionary(zip(apps.map(\.processIdentifier), perApp), uniquingKeysWith: { $1 })
+    spaceChanged = false
     // Recently focused windows first; the rest keep their z-order behind them.
     let rank = Dictionary(mru.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
     func key(_ w: Win) -> Int { rank[w.id] ?? mru.count + w.z }
@@ -68,32 +96,86 @@ func listWindows() -> [Win] {
 // activating an app raises all of its windows, so it groups them by app.
 var mru: [CGWindowID] = []
 var observers: [pid_t: AXObserver] = [:]
+// Apps that have accepted or refused main-window notifications.
+var mainSettled: Set<pid_t> = []
 
-// Saved so a restart (e.g. a rebuild) keeps the order; window ids outlive our process.
-func touch(_ id: CGWindowID) {
+// The window each app focused last.
+var lastFocused: [pid_t: CGWindowID] = [:]
+
+// Window ids outlive our process but start over at boot.
+let bootID: String = {
+    var buf = [CChar](repeating: 0, count: 64), n = 64
+    return sysctlbyname("kern.bootsessionuuid", &buf, &n, nil, 0) == 0 ? String(cString: buf) : ""
+}()
+
+// Saved so a restart (e.g. a rebuild) keeps the order.
+func touch(_ id: CGWindowID, _ pid: pid_t, behind: Bool = false) {
     guard id != 0 else { return }
-    mru.removeAll { $0 == id }
-    mru.insert(id, at: 0)
+    // A window that comes up in a background app takes the place of the one it replaced there.
+    let place = behind ? lastFocused[pid].flatMap { mru.firstIndex(of: $0) } : 0
+    lastFocused[pid] = id
+    guard let place, !(behind && mru.prefix(place + 1).contains(id)) else { return }
+    mru.insert(id, at: place)
+    mru = mru.enumerated().filter { $0.offset == place || $0.element != id }.map(\.element)
     if mru.count > 500 { mru.removeLast(mru.count - 500) }
     UserDefaults.standard.set(mru, forKey: "mru")
+    UserDefaults.standard.set(bootID, forKey: "boot")
 }
 
-func touch(_ w: AXUIElement) {
+// The window last switched to, until its app reports it as focused. For a moment macOS may still name
+// the app that was left, and a busy app its old window.
+var pending: (id: CGWindowID, pid: pid_t, until: TimeInterval)?
+
+func unconfirmed() -> (id: CGWindowID, pid: pid_t)? {
+    guard let p = pending, ProcessInfo.processInfo.systemUptime < p.until else { return nil }
+    return (p.id, p.pid)
+}
+
+func touch(_ w: AXUIElement, behind: Bool = false) {
+    var id: CGWindowID = 0, pid: pid_t = 0
+    _AXUIElementGetWindow(w, &id)
+    AXUIElementGetPid(w, &pid)
+    if id == pending?.id, isFront(pid) { pending = nil }
+    remember(w, id, pid)
+    touch(id, pid, behind: behind)
+}
+
+func touchFocused(_ app: NSRunningApplication?) {
+    guard let app, let w: AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute) else { return }
     var id: CGWindowID = 0
     _AXUIElementGetWindow(w, &id)
-    touch(id)
+    if let p = unconfirmed(), p.pid == app.processIdentifier, p.id != id { return }
+    touch(w)
 }
 
-// Watches an app's focused window. Fails while the app is still launching; later calls retry.
-func observe(_ app: NSRunningApplication) {
+func isFront(_ pid: pid_t) -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+
+// Watches an app's focused window. Fails while the app is still launching, hence the retries.
+func observe(_ app: NSRunningApplication, retries: Int = 0) {
     let pid = app.processIdentifier
-    guard app.activationPolicy == .regular, pid != getpid(), observers[pid] == nil else { return }
-    var obs: AXObserver?
-    guard AXObserverCreate(pid, { _, el, _, _ in touch(el) }, &obs) == .success, let obs,
-          AXObserverAddNotification(obs, AXUIElementCreateApplication(pid), kAXFocusedWindowChangedNotification as CFString, nil) == .success
-    else { return }
-    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
-    observers[pid] = obs
+    guard app.activationPolicy == .regular, pid != getpid(), !mainSettled.contains(pid), !app.isTerminated else { return }
+    let el = AXUIElementCreateApplication(pid)
+    if observers[pid] == nil {
+        var obs: AXObserver?
+        if AXObserverCreate(pid, { _, el, _, _ in
+            var pid: pid_t = 0
+            AXUIElementGetPid(el, &pid)
+            touch(el, behind: !isFront(pid))
+        }, &obs) == .success, let obs, AXObserverAddNotification(obs, el, kAXFocusedWindowChangedNotification as CFString, nil) == .success {
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            observers[pid] = obs
+        }
+    }
+    // Changing tabs only changes the main window: each tab is a window, but no focus change is sent.
+    // Some apps do not support this one and do without; only a timeout is worth another try.
+    if let obs = observers[pid], AXObserverAddNotification(obs, el, kAXMainWindowChangedNotification as CFString, nil) != .cannotComplete {
+        mainSettled.insert(pid)
+    } else if retries > 0 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            observe(app, retries: retries - 1)
+            if observers[pid] != nil, isFront(pid) { touchFocused(app) }
+        }
+    }
 }
 
 // Needs Accessibility, so it runs at launch and again on every switch until granted.
@@ -101,11 +183,16 @@ func trackRecency() {
     guard AXIsProcessTrusted() else { return }
     // Without history, z-order is the best guess, but it is grouped by app; saved history comes first.
     if mru.isEmpty {
-        let saved = UserDefaults.standard.array(forKey: "mru") as? [CGWindowID] ?? []
+        let boot = UserDefaults.standard.string(forKey: "boot") ?? bootID
+        let saved = boot == bootID ? UserDefaults.standard.array(forKey: "mru") as? [CGWindowID] ?? [] : []
         let known = Set(saved)
-        mru = saved + listWindows().map(\.id).filter { $0 != 0 && !known.contains($0) }
+        mru = saved
+        let wins = listWindows().filter { $0.id != 0 }
+        mru += wins.map(\.id).filter { !known.contains($0) }
+        // Best guess at what each app focused last: its most recent window.
+        for w in wins where lastFocused[w.app.processIdentifier] == nil { lastFocused[w.app.processIdentifier] = w.id }
     }
-    NSWorkspace.shared.runningApplications.forEach(observe)
+    NSWorkspace.shared.runningApplications.forEach { observe($0) }
 }
 
 // Private SkyLight calls, as used by alt-tab-macos and yabai. The public ways to activate an app
@@ -278,6 +365,7 @@ final class Switcher {
     let grid = Grid()
     var active = false
     var timer: Timer?
+    var lastTick = 0.0, finishAt = 0.0, slowStart = false
     var showWork: DispatchWorkItem?
     var tempKeys: [EventHotKeyRef] = []
 
@@ -303,6 +391,7 @@ final class Switcher {
     }
 
     func hotkey(_ id: UInt32) {
+        finishIfPressedAgain()
         switch id {
         case 1, 2:
             let d = id == 1 ? 1 : -1
@@ -318,26 +407,58 @@ final class Switcher {
 
     func start(_ d: Int) {
         guard AXIsProcessTrusted() else { promptAccessibility(); return }
+        let began = ProcessInfo.processInfo.systemUptime
         trackRecency()
+        // The window being left must come second next time, even if its focus event was missed.
+        let front = NSWorkspace.shared.frontmostApplication
+        var current = front?.processIdentifier
+        touchFocused(front)
+        // Right after a switch, trust the switch over what is reported.
+        if let p = unconfirmed() { touch(p.id, p.pid); current = p.pid }
         let wins = listWindows()
         guard !wins.isEmpty else { return }
         active = true
         grid.wins = wins
         // Skip the current window only if it is in the list (the frontmost app may have no standard window).
-        let skip = wins.count > 1 && wins[0].app.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier ? 1 : 0
+        let skip = wins.count > 1 && wins[0].app.processIdentifier == current ? 1 : 0
         grid.sel = d > 0 ? skip : wins.count - 1
         tempKeys = [register(kVK_Escape, optionKey, 3), register(kVK_LeftArrow, optionKey, 4), register(kVK_RightArrow, optionKey, 5),
                     register(kVK_UpArrow, optionKey, 6), register(kVK_DownArrow, optionKey, 7)].compactMap { $0 }
-        let t = Timer(timeInterval: 0.01, repeats: true) { [unowned self] _ in if !optionDown() { self.finish() } }
+        finishAt = 0
+        lastTick = ProcessInfo.processInfo.systemUptime
+        slowStart = lastTick - began > 0.05
+        let t = Timer(timeInterval: 0.01, repeats: true) { [unowned self] _ in self.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         makeClickTap()
         swallowUp = false
         if let clickTap { CGEvent.tapEnable(tap: clickTap, enable: true) }
         // Quick taps switch without ever showing the panel.
-        let w = DispatchWorkItem { [unowned self] in self.show() }
+        let w = DispatchWorkItem { [unowned self] in
+            self.tick()  // Option may be up already
+            if self.active && self.finishAt == 0 { self.show() }
+        }
         showWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: w)
+    }
+
+    // Switches once Option is up. After a stall (a busy app or system), taps made before the release
+    // can still be on their way, and would otherwise start a second switch. Those made while start()
+    // was listing windows are already queued here, so they need less time.
+    func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let grace = now - lastTick > 0.05 ? 0.1 : slowStart ? 0.03 : 0
+        lastTick = now
+        slowStart = false
+        finishIfPressedAgain()
+        guard active, !optionDown() else { return }
+        if finishAt == 0 { finishAt = now + grace }
+        if now >= finishAt { finish() }
+    }
+
+    // Option was released and is down again: that is a new switch, so complete the one still waiting.
+    func finishIfPressedAgain() {
+        if active && finishAt != 0 && optionDown() { finish() }
     }
 
     func show() {
@@ -408,7 +529,8 @@ final class Switcher {
         let w = grid.wins[grid.sel]
         stop()
         focus(w)
-        touch(w.id)
+        touch(w.id, w.app.processIdentifier)
+        pending = w.id == 0 ? nil : (w.id, w.app.processIdentifier, ProcessInfo.processInfo.systemUptime + 0.7)
     }
 
     func stop() {
@@ -497,13 +619,16 @@ if !AXIsProcessTrusted() { promptAccessibility() }
 let ws = NSWorkspace.shared.notificationCenter
 ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
     guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-    if let w: AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute) { touch(w) }
-    observe(app)
+    touchFocused(app)
+    observe(app, retries: 20)
 }
 ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { n in
     guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
     observers[app.processIdentifier] = nil
+    mainSettled.remove(app.processIdentifier)
+    lastFocused[app.processIdentifier] = nil
 }
+ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { _ in spaceChanged = true }
 trackRecency()
 if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
 
