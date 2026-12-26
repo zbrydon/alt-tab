@@ -27,6 +27,21 @@ Quit: `killall AltTab`.
 
 The selected tile shows a close button (closes that window) and a quit button (quits its app). Hover to select, click a tile to switch to it, click anywhere else to cancel.
 
+## Tests
+
+```sh
+make test                      # every scenario, about 2.5 minutes
+make test ONLY=tab-switch      # one scenario, or several separated by commas
+make test REPEAT=3             # each scenario three times
+make test-apps                 # Ghostty, Firefox Developer Edition and Zed
+```
+
+The tests drive the real AltTab.app with real key presses, clicks and windows, then check which window has focus. They take over keyboard and focus, so keep your hands off while they run; `killall e2e` stops them. The terminal needs the Accessibility permission.
+
+They quit the running AltTab and afterwards restore its saved order and relaunch it. `make test` uses small test apps (`tests/Fixture.swift`). `make test-apps` opens new windows in the real apps and closes them again.
+
+"Inconclusive" means a scenario could not be set up, usually because something else took focus. Run it again.
+
 ## Keeping the permission across rebuilds
 
 macOS ties the Accessibility grant to the code signature. The default ad-hoc signature changes every build, so the grant is lost. Fix it once with a self-signed certificate:

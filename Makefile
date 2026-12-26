@@ -27,7 +27,33 @@ reset:
 	tccutil reset Accessibility local.alttab
 	tccutil reset ScreenCapture local.alttab
 
-clean:
-	rm -rf $(APP)
+# End-to-end tests. They take over keyboard and focus. ONLY=<scenario> runs one, REPEAT=<n> repeats each.
+T := tests/build
+FIXTURES := $(foreach n,A B C,$(T)/Fixture$(n).app/Contents/MacOS/Fixture)
 
-.PHONY: all run install reset clean
+test: all test-build
+	REPEAT=$(REPEAT) $(T)/e2e $(APP) $(T) $(ONLY)
+
+# The same against Ghostty, Firefox Developer Edition and Zed, in new windows that it closes again.
+test-apps: all test-build
+	$(T)/e2e $(APP) $(T) real-apps,real-tabs
+
+test-build: $(T)/e2e $(FIXTURES)
+
+$(T)/e2e: tests/e2e.swift
+	mkdir -p $(T)
+	swiftc -swift-version 5 -o $@ $<
+
+$(T)/Fixture%.app/Contents/MacOS/Fixture: tests/Fixture.swift
+	mkdir -p $(@D)
+	plutil -create xml1 $(@D)/../Info.plist
+	plutil -insert CFBundleExecutable -string Fixture $(@D)/../Info.plist
+	plutil -insert CFBundleIdentifier -string local.alttab.fixture$* $(@D)/../Info.plist
+	plutil -insert CFBundleName -string "Fixture $*" $(@D)/../Info.plist
+	plutil -insert CFBundlePackageType -string APPL $(@D)/../Info.plist
+	swiftc -swift-version 5 -o $@ $<
+
+clean:
+	rm -rf $(APP) $(T)
+
+.PHONY: all run install reset clean test test-apps test-build
